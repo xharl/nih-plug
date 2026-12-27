@@ -1826,6 +1826,13 @@ impl<P: ClapPlugin> Wrapper<P> {
         let task_posted = self.schedule_gui(Task::ParameterValuesChanged);
         nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
 
+        // Loading a state changes parameter values, so the host also needs to re-read them
+        // (`clap_host_params.rescan(CLAP_PARAM_RESCAN_VALUES)`); without this hosts that
+        // cache parameter values keep showing the old ones (clap-validator
+        // `state-reproducibility-*`).
+        let task_posted = self.schedule_gui(Task::RescanParamValues);
+        nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+
         // TODO: Right now there's no way to know if loading the state changed the GUI's size. We
         //       could keep track of the last known size and compare the GUI's current size against
         //       that but that also seems brittle.
@@ -3153,14 +3160,25 @@ impl<P: ClapPlugin> Wrapper<P> {
         }
         let length = u64::from_le_bytes(length_bytes);
 
-        let mut read_buffer: Vec<u8> = Vec::with_capacity(length as usize);
-        if !read_stream(&*stream, read_buffer.spare_capacity_mut()) {
-            nih_debug_assert_failure!(
-                "Error or end of stream while reading the state buffer from the stream."
-            );
-            return false;
+        // The length prefix comes from the stream and cannot be trusted, so the state is
+        // read in bounded chunks instead of preallocating `length` bytes up front: a
+        // bogus length then fails on the first missing chunk instead of aborting the host
+        // with an allocation failure (clap-validator `state-invalid-random`).
+        const STATE_READ_CHUNK: usize = 64 * 1024;
+        let mut read_buffer: Vec<u8> = Vec::new();
+        let mut remaining = length;
+        while remaining > 0 {
+            let chunk = remaining.min(STATE_READ_CHUNK as u64) as usize;
+            let start = read_buffer.len();
+            read_buffer.resize(start + chunk, 0);
+            if !read_stream(&*stream, &mut read_buffer[start..]) {
+                nih_debug_assert_failure!(
+                    "Error or end of stream while reading the state buffer from the stream."
+                );
+                return false;
+            }
+            remaining -= chunk as u64;
         }
-        read_buffer.set_len(length as usize);
 
         match state::deserialize_json(&read_buffer) {
             Some(mut state) => {
